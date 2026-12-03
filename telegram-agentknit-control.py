@@ -5,6 +5,7 @@ import json
 import os
 import select
 import shutil
+import socket
 import stat
 import sqlite3
 import subprocess
@@ -2120,6 +2121,84 @@ def check_requirements():
     return 0
 
 
+# Agent card: announced at startup so agent-fleet's census (agents.py list) finds this bot, its
+# @handle, its responsibility and how to manage it (fleet.py: unit, checkout) without a static fleet.json
+# entry. One file per process, <dir>/<pid>.json; the census trusts it as live only while that process runs
+# and was started before it, and reports the bot down from the card of a process that is gone.
+AGENT_CARDS_DIR = os.environ.get("TELEGRAM_AGENTKNIT_AGENT_CARDS_DIR", os.path.expanduser("~/.local/state/agent-cards"))
+# the backend agentknit drives (claude, codex, ...): BACKEND in the config file, for fleet.py's auth check and login runbook
+BACKEND = os.environ.get("TELEGRAM_AGENTKNIT_BACKEND", "agentknit")
+
+
+def agent_card(username, inbox_topic="", host=None, user=None):
+    """The card for a bot whose Telegram username is `username` (from getMe). Name and
+    responsibility: AGENT_NAME / RESPONSIBILITY in the config file (or TELEGRAM_AGENTKNIT_AGENT_NAME /
+    TELEGRAM_AGENTKNIT_RESPONSIBILITY), else the username without its `_bot` suffix and a generic sentence."""
+    host = host or socket.gethostname().split(".")[0]
+    card = {
+        "name": CFG.get("AGENT_NAME") or os.environ.get("TELEGRAM_AGENTKNIT_AGENT_NAME") or username.removesuffix("_bot"),
+        "telegram": "@" + username,
+        "responsibility": CFG.get("RESPONSIBILITY") or os.environ.get("TELEGRAM_AGENTKNIT_RESPONSIBILITY")
+        or f"agentknit on {host} driven from Telegram (@{username})",
+    }
+    if inbox_topic:
+        card["inbox"] = f"{user or os.environ.get('USER') or os.getlogin()}:{inbox_topic}"
+    return card
+
+
+def deploy_facts(script=None, cgroup="/proc/self/cgroup"):
+    """What agent-fleet's fleet.py needs to update and restart this bot: the backend, the systemd unit
+    running it (from its cgroup), and the git checkout holding the script with its branch. A script
+    inside a bigger checkout (a host that tracks / in git) is `repo_kind: system`: fleet.py leaves it."""
+    facts = {"backend": CFG.get("BACKEND") or BACKEND}
+    try:
+        with open(cgroup, encoding="utf-8") as file:
+            for line in file:
+                leaf = line.strip().rsplit("/", 1)[-1]
+                if leaf.endswith(".service"):
+                    facts["unit"] = leaf[:-len(".service")]
+    except OSError:
+        pass
+    here = os.path.dirname(os.path.realpath(script or __file__))
+
+    def git(*args):
+        try:
+            r = subprocess.run(["git", "-C", here, *args], capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+        return r.stdout.strip() if r.returncode == 0 else ""
+
+    if top := git("rev-parse", "--show-toplevel"):
+        facts["repo"] = os.path.realpath(top)
+        facts["branch"] = git("symbolic-ref", "--short", "HEAD")  # "" when detached
+        if facts["repo"] != here:
+            facts["repo_kind"] = "system"
+    return facts
+
+
+def write_agent_card(card, directory=None, pid=None):
+    """Writes this process's card and removes the cards this bot's earlier, dead processes left.
+    A dead process's card of another bot stays: it is that bot's last-seen record. Returns the path."""
+    directory = directory or AGENT_CARDS_DIR
+    pid = pid or os.getpid()
+    os.makedirs(directory, exist_ok=True)
+    for name in os.listdir(directory):
+        stem = name[:-5] if name.endswith(".json") else ""
+        if stem.isdigit() and int(stem) != pid and not os.path.exists(f"/proc/{stem}"):
+            try:
+                with open(os.path.join(directory, name), encoding="utf-8") as file:
+                    old = json.load(file)
+                if isinstance(old, dict) and old.get("name") == card.get("name"):
+                    os.remove(os.path.join(directory, name))
+            except (OSError, ValueError):
+                pass
+    path = os.path.join(directory, f"{pid}.json")
+    with open(path + ".tmp", "w", encoding="utf-8") as file:
+        json.dump(card, file)
+    os.replace(path + ".tmp", path)
+    return path
+
+
 def main():
     global CFG, API_PREFIX, TASKS, TASK_WORKER, AGENT_SPEC, AGENTKNIT_MODEL, AGENTKNIT_ENDPOINT, SYSTEM_PROMPT_SUPPLEMENT, ACTIVE_AGENT, ACTIVE_PROJECT
     try:
@@ -2183,9 +2262,15 @@ def main():
     except Exception as error:
         print(f"telegram-agentknit-control: agentknit runtime failed: {error}", file=sys.stderr, flush=True)
     try:
-        api("getMe")
+        bot = api("getMe")
     except Exception as error:
+        bot = {}
         print(f"telegram-agentknit-control: sender preflight failed: {error}", file=sys.stderr, flush=True)
+    if bot.get("username"):
+        try:
+            write_agent_card({**agent_card(bot["username"]), **deploy_facts()})
+        except Exception as error:  # discovery only: the bot works without it
+            print(f"telegram-agentknit-control: agent card not written: {error}", file=sys.stderr, flush=True)
     while True:
         try:
             updates = api("getUpdates", {"offset": state.get("offset", 0), "timeout": 30, "allowed_updates": json.dumps(["message", "callback_query"])})
